@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# caelestia-border-sync — wallpaper-aware borders for caelestia-shell
+
+usage() {
+    cat <<'EOF'
+Usage: caelestia-border-sync [OPTIONS]
+
+OPTIONS:
+  --once      Run once (no loop)
+  --dry-run   Print what would be done, don't change anything
+  -h, --help  Show this help
+EOF
+    exit 0
+}
+
+ONCE=0
+DRY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --once) ONCE=1 ;;
+        --dry-run) DRY=1; ONCE=1 ;;
+        -h|--help) usage ;;
+        *) echo "Unknown: $1" >&2; usage ;;
+    esac
+    shift
+done
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/caelestia-border-sync"
+[ -f "$CONFIG_DIR/config" ] && source "$CONFIG_DIR/config"
+
+: "${WPS:=$HOME/.local/state/caelestia/wallpaper/path.txt}"
+: "${SCHEME:=$HOME/.local/state/caelestia/scheme.json}"
+: "${FASTFETCH:=$HOME/.config/fastfetch/config.jsonc}"
+CACHE="${CACHE:-$HOME/.cache/caelestia-border-sync}"
+LAST_FILE="$CACHE/last_wallpaper"
+COLOR_CACHE="$CACHE/last_color"
+
+mkdir -p "$CACHE"
+
+mk_rgba() {
+    local h="$1" a="$2"
+    printf "rgba(%02X%02X%02X%s)" $((16#${h:0:2})) $((16#${h:2:2})) $((16#${h:4:2})) "$a"
+}
+
+hex2ansi() {
+    local h="$1"
+    printf "38;2;%d;%d;%d" $((16#${h:0:2})) $((16#${h:2:2})) $((16#${h:4:2}))
+}
+
+ensure_visible() {
+    local hex="$1" threshold=155
+    local r=$((16#${hex:0:2})) g=$((16#${hex:2:2})) b=$((16#${hex:4:2}))
+    local luma=$(( (r * 299 + g * 587 + b * 114) / 1000 ))
+    [ "$luma" -ge "$threshold" ] && echo "$hex" && return
+    r=$(( r + (255 - r) * 40 / 100 ))
+    g=$(( g + (255 - g) * 40 / 100 ))
+    b=$(( b + (255 - b) * 40 / 100 ))
+    printf "%02X%02X%02X" "$r" "$g" "$b"
+}
+
+get_wallpaper() {
+    if [ -f "$WPS" ]; then cat "$WPS"; fi
+}
+
+get_accent() {
+    [ ! -f "$SCHEME" ] && return 1
+    local c
+    c=$(jq -r '.colours.primary // empty' "$SCHEME" 2>/dev/null)
+    [ -n "$c" ] && echo "$c" && return 0
+    return 1
+}
+
+set_border() {
+    local active="$1" inactive="$2"
+    [ "$DRY" -eq 1 ] && echo "  [dry] border $active" && return
+    hyprctl eval "hl.config{general={col={active_border=\"$active\",inactive_border=\"$inactive\"}}}" >/dev/null 2>&1
+}
+
+pulse() {
+    [ "$DRY" -eq 1 ] && echo "  [dry] pulse" && return
+    hyprctl eval "hl.config{general={border_size=4}}" >/dev/null 2>&1
+    sleep 0.12
+    hyprctl eval "hl.config{general={border_size=1}}" >/dev/null 2>&1
+}
+
+update_fastfetch() {
+    local hex="$1"
+    [ "$DRY" -eq 1 ] && echo "  [dry] fastfetch #$hex" && return
+    [ ! -f "$FASTFETCH" ] && return
+
+    local ansi
+    ansi=$(hex2ansi "$hex")
+    cp "$FASTFETCH" "$CACHE/fastfetch.bak"
+
+    cat > "$CACHE/current.jsonc" <<EOF
+{
+    "logo": { "color": { "1": "$ansi" } },
+    "display": { "color": { "keys": "$ansi" } }
+}
+EOF
+    cp "$CACHE/current.jsonc" "$FASTFETCH"
+    echo "  fastfetch: #$hex"
+}
+
+sync_once() {
+    local wp="$1"
+    echo ">> $wp"
+
+    local accent
+    accent=$(get_accent)
+    [ -z "$accent" ] && echo "  no colour in scheme.json" && return
+
+    echo "  accent: #$accent"
+    local ffcolor
+    ffcolor=$(ensure_visible "$accent")
+
+    set_border "$(mk_rgba "$accent" "CC")" "$(mk_rgba "$accent" "66")"
+    pulse
+    update_fastfetch "$ffcolor"
+    echo "  done"
+}
+
+if [ "$ONCE" -eq 1 ]; then
+    WP=$(get_wallpaper)
+    [ -n "$WP" ] && [ -f "$WP" ] && sync_once "$WP" || echo "no wallpaper" >&2
+    exit 0
+fi
+
+echo ">> daemon starting"
+WP=$(get_wallpaper)
+[ -n "$WP" ] && [ -f "$WP" ] && sync_once "$WP"
+echo "$WP" > "$LAST_FILE"
+echo "$(get_accent)" > "$COLOR_CACHE"
+
+LAST="$WP"
+while true; do
+    WP=$(get_wallpaper)
+    if [ -n "$WP" ] && [ "$WP" != "$LAST" ] && [ -f "$WP" ]; then
+        sync_once "$WP"
+        echo "$WP" > "$LAST_FILE"
+        echo "$(get_accent)" > "$COLOR_CACHE"
+        LAST="$WP"
+    fi
+    sleep 1
+done
