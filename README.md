@@ -1,5 +1,7 @@
 # caelestia-border-sync
 
+## This is not going to be updated, since I use end4-pC now, and I've switched to quicksync.
+
 Syncs your wallpaper colour to Hyprland borders and fastfetch.
 Designed for [caelestia-shell](https://github.com/caelestia-dots/shell).
 
